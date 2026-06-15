@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=Toys
+Name=Loadout
 GenericName=Gaming & Software Catalog
-Comment=Gaming control panel + LinuxToys software catalog for COSMIC
-Exec=cosmic-toys
+Comment=Cross-desktop gaming control panel + software catalog (COSMIC / KDE / GNOME)
+Exec=loadout
 Icon=input-gaming
 Terminal=false
 Categories=Game;System;Settings;PackageManager;
 Keywords=games;gaming;install;software;apps;hdr;gamescope;proton;mangohud;linuxtoys;
 StartupNotify=true
-StartupWMClass=ru.sigmachan.Toys
+StartupWMClass=ru.sigmachan.Loadout

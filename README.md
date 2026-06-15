@@ -1,29 +1,37 @@
-# cosmic-toys
+# Loadout
 
-A native **COSMIC** gaming control panel **+** software catalog, written in Rust on
+A native gaming control panel **+** software catalog for Linux, written in Rust on
 [libcosmic](https://github.com/pop-os/libcosmic). Single window, no web stack, no
-daemon, no telemetry — and zero runtime dependencies beyond the desktop itself.
+daemon, no telemetry — and zero hard runtime dependencies beyond the desktop itself.
 
 It started as a convenient way to browse the [LinuxToys](https://github.com/psygreg/linuxtoys)
 software recommendations, then grew a gaming dashboard that drives the rest of the
-stack (HDR, GPU, gamescope, Proton).
+stack (HDR, GPU, displays, Proton).
 
-![COSMIC](https://img.shields.io/badge/desktop-COSMIC-cba6f7) ![Rust](https://img.shields.io/badge/rust-libcosmic-fab387) ![license](https://img.shields.io/badge/license-MIT-a6e3a1)
+**Cross-desktop:** built on libcosmic, so the binary runs on **COSMIC, KDE Plasma,
+and GNOME** (any Wayland/X11 session). Desktop-specific actions — display/HDR
+settings — auto-route to the native tool of whatever desktop you're on.
+
+**Cross-distro:** when [LinuxToys](https://github.com/psygreg/linuxtoys) is installed,
+installs run through *its* multi-distro engine (Arch, Fedora, Debian/Ubuntu,
+openSUSE, …); otherwise they fall back to a native `paru` / `flatpak` command.
+
+![desktops](https://img.shields.io/badge/desktop-COSMIC%20%C2%B7%20KDE%20%C2%B7%20GNOME-cba6f7) ![Rust](https://img.shields.io/badge/rust-libcosmic-fab387) ![license](https://img.shields.io/badge/license-MIT-a6e3a1)
 
 ## What it does
 
 ### ⚡ Ready to Play — gaming dashboard
 The landing page. Tiles that *link to the tools that already own each job* rather
-than re-implement them:
+than re-implement them. Display/HDR tiles route to the **native tool of your desktop**:
 
-| Tile | Action |
-|------|--------|
-| **HDR / wide gamut** | opens `kms-hdr-panel` |
-| **Shader cache** | purges GL / Vulkan / DXVK / Steam shader caches (with a terminal confirm) |
-| **GPU — LACT** | launches `lact gui` |
-| **Gamescope / Displays** | opens `cosmic-settings` (the Gaming page) |
-| **MangoHud** | edits `~/.config/MangoHud/MangoHud.conf` |
-| **Proton GE / EM** | opens `compatibilitytools.d` |
+| Tile | COSMIC | KDE | GNOME |
+|------|--------|-----|-------|
+| **HDR / wide gamut** | `kms-hdr-panel` | `systemsettings kcm_kscreen` | `gnome-control-center display` |
+| **Display settings** | `cosmic-settings` | `systemsettings` | `gnome-control-center` |
+| **Shader cache** | purges GL / Vulkan / DXVK / Steam shader caches (terminal confirm) | | |
+| **GPU — LACT** | launches `lact gui` | | |
+| **MangoHud** | edits `~/.config/MangoHud/MangoHud.conf` | | |
+| **Proton GE / EM** | opens `compatibilitytools.d` | | |
 
 ### 📦 Software catalog — 232 curated apps, 13 categories
 - **One-click install** for 173 of them — `paru -S` for native packages,
@@ -39,14 +47,18 @@ than re-implement them:
 ## Install
 
 ```sh
-git clone https://github.com/Sigmachan/cosmic-toys
-cd cosmic-toys
+git clone https://github.com/Sigmachan/loadout
+cd loadout
 cargo build --release
-install -Dm755 target/release/cosmic-toys ~/.local/bin/cosmic-toys
-install -Dm644 ru.sigmachan.Toys.desktop ~/.local/share/applications/ru.sigmachan.Toys.desktop
+install -Dm755 target/release/loadout ~/.local/bin/loadout
+install -Dm644 ru.sigmachan.Loadout.desktop ~/.local/share/applications/ru.sigmachan.Loadout.desktop
 ```
 
-Then launch **Toys** from the COSMIC launcher, or run `cosmic-toys`.
+Then launch **Loadout** from your app launcher, or run `loadout`.
+
+> Optional: install [LinuxToys](https://github.com/psygreg/linuxtoys) to get
+> cross-distro installs and its tweak / driver / repo scripts. Without it,
+> installs fall back to native `paru` / `flatpak` commands.
 
 ## Catalog data
 

@@ -1,4 +1,4 @@
-// cosmic-toys — native COSMIC catalog browser for LinuxToys software recommendations.
+// Loadout — a cross-desktop gaming control panel + LinuxToys software catalog.
 // Author: Kira & Ethan
 
 mod catalog;
@@ -52,6 +52,59 @@ enum Status {
     Missing,
 }
 
+/// Desktop environment, for routing settings/HDR actions to the native tool.
+#[derive(Clone, Copy, PartialEq)]
+enum De {
+    Cosmic,
+    Kde,
+    Gnome,
+    Other,
+}
+
+fn detect_de() -> De {
+    let d = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_uppercase();
+    if d.contains("COSMIC") {
+        De::Cosmic
+    } else if d.contains("KDE") || d.contains("PLASMA") {
+        De::Kde
+    } else if d.contains("GNOME") {
+        De::Gnome
+    } else {
+        De::Other
+    }
+}
+
+/// Is `bin` on PATH? (No subprocess — just a filesystem check.)
+fn has(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|p| p.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+/// Open the native settings app for this desktop.
+fn settings_cmd(de: De) -> &'static str {
+    match de {
+        De::Cosmic => "cosmic-settings",
+        De::Kde => "systemsettings",
+        De::Gnome => "gnome-control-center",
+        De::Other => "xdg-open settings:",
+    }
+}
+
+/// Open native HDR / display controls.
+fn hdr_cmd(de: De) -> &'static str {
+    match de {
+        // Kira's own injector panel on COSMIC; native display KCM/panel elsewhere.
+        De::Cosmic if has("kms-hdr-panel") => "kms-hdr-panel",
+        De::Cosmic => "cosmic-settings",
+        De::Kde => "systemsettings kcm_kscreen",
+        De::Gnome => "gnome-control-center display",
+        De::Other => "xdg-open settings:",
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     Search(String),
@@ -72,6 +125,9 @@ pub struct App {
     nav_model: nav_bar::Model,
     query: String,
     installed: Installed,
+    de: De,
+    /// LinuxToys present → installs run through its multi-distro engine.
+    lt: bool,
 }
 
 impl App {
@@ -80,6 +136,19 @@ impl App {
             .active_data::<usize>()
             .copied()
             .unwrap_or(DASH)
+    }
+
+    /// The install command for an entry: prefer LinuxToys' cross-distro engine
+    /// when present (handles every distro + its own tweaks/drivers/repos),
+    /// else fall back to the baked native/flatpak command.
+    fn install_cmd(&self, pkg: &Pkg) -> Option<String> {
+        if self.lt && !pkg.script.is_empty() {
+            Some(format!("linuxtoys --install --script {} -y", pkg.script))
+        } else if !pkg.install.is_empty() {
+            Some(pkg.install.to_string())
+        } else {
+            None
+        }
     }
 
     /// Installed status for one catalog entry, derived from its install command.
@@ -146,7 +215,7 @@ impl cosmic::Application for App {
     type Executor = executor::Default;
     type Flags = ();
     type Message = Message;
-    const APP_ID: &'static str = "ru.sigmachan.Toys";
+    const APP_ID: &'static str = "ru.sigmachan.Loadout";
 
     fn core(&self) -> &Core {
         &self.core
@@ -176,8 +245,10 @@ impl cosmic::Application for App {
             nav_model,
             query: String::new(),
             installed: Installed::default(),
+            de: detect_de(),
+            lt: has("linuxtoys"),
         };
-        app.set_header_title("Toys — LinuxToys catalog".into());
+        app.set_header_title("Loadout — gaming & software catalog".into());
         let cmd = app.update_title();
         (app, cosmic::app::Task::batch(vec![cmd, scan_task()]))
     }
@@ -228,7 +299,7 @@ impl cosmic::Application for App {
                 for pkg in cat.items {
                     let hay = format!("{} {} {}", pkg.name, pkg.host, cat.title).to_lowercase();
                     if hay.contains(&q) {
-                        cards.push(card(pkg, self.status_of(pkg)));
+                        cards.push(card(pkg, self.status_of(pkg), self.install_cmd(pkg)));
                     }
                 }
             }
@@ -243,7 +314,7 @@ impl cosmic::Application for App {
             };
             (heading, body)
         } else if active == DASH {
-            ("⚡ Готово к игре".to_string(), dashboard())
+            ("⚡ Готово к игре".to_string(), dashboard(self.de))
         } else {
             let cat = &CATALOG[active];
             let picks = essentials(cat.id);
@@ -252,14 +323,14 @@ impl cosmic::Application for App {
             let mut ess: Vec<Element<Self::Message>> = Vec::new();
             for name in picks {
                 if let Some(pkg) = cat.items.iter().find(|p| p.name == *name) {
-                    ess.push(card(pkg, self.status_of(pkg)));
+                    ess.push(card(pkg, self.status_of(pkg), self.install_cmd(pkg)));
                 }
             }
             let rest: Vec<Element<Self::Message>> = cat
                 .items
                 .iter()
                 .filter(|p| !picks.contains(&p.name))
-                .map(|p| card(p, self.status_of(p)))
+                .map(|p| card(p, self.status_of(p), self.install_cmd(p)))
                 .collect();
 
             let installed = cat
@@ -308,8 +379,8 @@ impl App {
         } else {
             CATALOG[active].title
         };
-        let window_title = format!("{cat} — Toys");
-        self.set_header_title(format!("Toys  ·  {cat}"));
+        let window_title = format!("{cat} — Loadout");
+        self.set_header_title(format!("Loadout  ·  {cat}"));
         if let Some(id) = self.core.main_window_id() {
             self.set_window_title(window_title, id)
         } else {
@@ -444,8 +515,9 @@ fn essentials(cat_id: &str) -> &'static [&'static str] {
     }
 }
 
-/// One software recommendation card.
-fn card(pkg: &'static Pkg, status: Status) -> Element<'static, Message> {
+/// One software recommendation card. `install` is the resolved install command
+/// (LinuxToys engine or native fallback), or `None` when the entry is repo-only.
+fn card(pkg: &'static Pkg, status: Status, install: Option<String>) -> Element<'static, Message> {
     let s = cosmic::theme::spacing();
     let installed = status == Status::Installed;
 
@@ -467,7 +539,7 @@ fn card(pkg: &'static Pkg, status: Status) -> Element<'static, Message> {
     }
 
     let mut actions = widget::Row::with_capacity(3).spacing(s.space_xs);
-    if !pkg.install.is_empty() {
+    if let Some(cmd) = install.clone() {
         let label = if installed {
             "Переустановить"
         } else {
@@ -478,7 +550,7 @@ fn card(pkg: &'static Pkg, status: Status) -> Element<'static, Message> {
         } else {
             widget::button::suggested(label)
         };
-        actions = actions.push(button.on_press(Message::Install(pkg.install.to_string())));
+        actions = actions.push(button.on_press(Message::Install(cmd)));
     }
     if !pkg.url.is_empty() {
         actions = actions
@@ -489,8 +561,8 @@ fn card(pkg: &'static Pkg, status: Status) -> Element<'static, Message> {
 
     if installed {
         col = col.push(widget::text::caption("✓ установлено").class(cosmic::theme::Text::Accent));
-    } else if !pkg.install.is_empty() {
-        col = col.push(widget::text::caption(pkg.install));
+    } else if let Some(cmd) = install {
+        col = col.push(widget::text::caption(cmd));
     }
 
     widget::container(col)
@@ -510,16 +582,15 @@ type Tile = (
 /// Gaming control panel — tiles that drive Kira's own stack (kms-hdr, LACT,
 /// cosmic-settings) plus a few zero-dependency maintenance actions. We link to
 /// existing tools rather than re-implement their controls.
-fn dashboard() -> Element<'static, Message> {
+fn dashboard(de: De) -> Element<'static, Message> {
     let s = cosmic::theme::spacing();
 
     // (title, description, buttons[(label, suggested?, message)])
-    let tiles: Vec<Tile> =
-        vec![
+    let tiles: Vec<Tile> = vec![
         (
             "HDR / широкий гамут",
-            "Управление HDR на твоём kms-hdr injector'е — пик-нит, SDR-white, OLED-уход.",
-            vec![("Открыть HDR-панель", true, Message::Launch("kms-hdr-panel".into()))],
+            "HDR и широкий гамут — нативная панель твоего рабочего стола.",
+            vec![("Открыть HDR", true, Message::Launch(hdr_cmd(de).into()))],
         ),
         (
             "Шейдер-кэш",
@@ -528,18 +599,26 @@ fn dashboard() -> Element<'static, Message> {
         ),
         (
             "GPU — LACT",
-            "Тонкая настройка RTX 5090: power limit, частоты, кривые, мониторинг.",
+            "Тонкая настройка GPU: power limit, частоты, кривые, мониторинг.",
             vec![("Открыть LACT", true, Message::Launch("lact gui".into()))],
         ),
         (
-            "Gamescope / Дисплеи",
-            "Глобальные gamescope-пресеты, VRR и HDR — твоя страница Gaming в cosmic-settings.",
-            vec![("Открыть настройки", true, Message::Launch("cosmic-settings".into()))],
+            "Настройки дисплея",
+            "Дисплеи, VRR, масштаб — нативные настройки твоего DE.",
+            vec![(
+                "Открыть настройки",
+                true,
+                Message::Launch(settings_cmd(de).into()),
+            )],
         ),
         (
             "MangoHud",
             "Правка оверлея: fps, frametime, gpu / cpu / vram / power, позиция.",
-            vec![("Править конфиг", true, Message::Install(MANGOHUD_EDIT.into()))],
+            vec![(
+                "Править конфиг",
+                true,
+                Message::Install(MANGOHUD_EDIT.into()),
+            )],
         ),
         (
             "Proton GE / EM",

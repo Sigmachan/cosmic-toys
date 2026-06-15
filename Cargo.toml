@@ -1,13 +1,13 @@
 [package]
-name = "cosmic-toys"
+name = "loadout"
 version = "0.1.0"
 edition = "2021"
-description = "Native COSMIC catalog browser for LinuxToys software recommendations"
+description = "Cross-desktop gaming control panel + LinuxToys software catalog (libcosmic)"
 authors = ["Kira & Ethan"]
 license = "MIT"
 
 [[bin]]
-name = "cosmic-toys"
+name = "loadout"
 path = "src/main.rs"
 
 [features]
