@@ -1,0 +1,34 @@
+[package]
+name = "cosmic-toys"
+version = "0.1.0"
+edition = "2021"
+description = "Native COSMIC catalog browser for LinuxToys software recommendations"
+authors = ["Kira & Ethan"]
+license = "MIT"
+
+[[bin]]
+name = "cosmic-toys"
+path = "src/main.rs"
+
+[features]
+default = ["wayland"]
+wayland = ["libcosmic/wayland"]
+
+[dependencies]
+env_logger = "0.11"
+tokio = { version = "1", features = ["process"] }
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+features = [
+    "winit",
+    "tokio",
+    "wgpu",
+    "a11y",
+    "single-instance",
+    "xdg-portal",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"

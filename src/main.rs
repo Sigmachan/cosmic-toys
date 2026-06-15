@@ -1,0 +1,646 @@
+// cosmic-toys — native COSMIC catalog browser for LinuxToys software recommendations.
+// Author: Kira & Ethan
+
+mod catalog;
+use catalog::{App as Pkg, CATALOG};
+
+use cosmic::app::Settings;
+use cosmic::iced::{Alignment, Length, Size};
+use cosmic::prelude::*;
+use cosmic::widget::nav_bar;
+use cosmic::{executor, widget, Core};
+use std::collections::HashSet;
+use std::process::{Command, Stdio};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let settings = Settings::default()
+        .size(Size::new(1180.0, 820.0))
+        .size_limits(
+            cosmic::iced::Limits::NONE
+                .min_width(640.0)
+                .min_height(480.0),
+        );
+    cosmic::app::run::<App>(settings, ())?;
+    Ok(())
+}
+
+/// Sentinel nav id for the gaming dashboard (vs. a real catalog category index).
+const DASH: usize = usize::MAX;
+
+const SHADER_PURGE: &str = "rm -rf ~/.cache/mesa_shader_cache ~/.cache/mesa_shader_cache_db \
+~/.nv/GLCache ~/.cache/nvidia/GLCache ~/.cache/*.dxvk-cache 2>/dev/null; \
+find ~/.local/share/Steam/steamapps/shadercache -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; \
+echo 'GL / Vulkan / DXVK shader caches cleared'";
+const MANGOHUD_EDIT: &str =
+    "mkdir -p ~/.config/MangoHud && ${EDITOR:-nano} ~/.config/MangoHud/MangoHud.conf";
+const PROTON_DIR: &str =
+    "mkdir -p ~/.local/share/Steam/compatibilitytools.d && xdg-open ~/.local/share/Steam/compatibilitytools.d";
+
+/// Installed-package state, gathered once with two cheap queries.
+#[derive(Clone, Debug, Default)]
+pub struct Installed {
+    pacman: HashSet<String>,
+    flatpak: HashSet<String>,
+    ready: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Status {
+    Unknown,
+    Installed,
+    Missing,
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Search(String),
+    Open(String),
+    Copy(String),
+    /// Run in a terminal with a confirm prompt (install / destructive actions).
+    Install(String),
+    /// Launch a GUI tool detached via `sh -c`.
+    Launch(String),
+    /// Result of the installed-package scan.
+    Scanned(Installed),
+    /// Re-run the installed-package scan (after an install).
+    Rescan,
+}
+
+pub struct App {
+    core: Core,
+    nav_model: nav_bar::Model,
+    query: String,
+    installed: Installed,
+}
+
+impl App {
+    fn active_cat(&self) -> usize {
+        self.nav_model
+            .active_data::<usize>()
+            .copied()
+            .unwrap_or(DASH)
+    }
+
+    /// Installed status for one catalog entry, derived from its install command.
+    fn status_of(&self, pkg: &Pkg) -> Status {
+        if !self.installed.ready || pkg.install.is_empty() {
+            return Status::Unknown;
+        }
+        if let Some(rest) = pkg.install.strip_prefix("paru -S --needed ") {
+            match rest.split_whitespace().next() {
+                Some(p) if self.installed.pacman.contains(p) => Status::Installed,
+                _ => Status::Missing,
+            }
+        } else if let Some(rest) = pkg.install.strip_prefix("flatpak install -y flathub ") {
+            match rest.split_whitespace().last() {
+                Some(id) if self.installed.flatpak.contains(id) => Status::Installed,
+                _ => Status::Missing,
+            }
+        } else {
+            Status::Unknown
+        }
+    }
+}
+
+fn scan_task() -> cosmic::app::Task<Message> {
+    cosmic::task::future(async { Message::Scanned(collect_installed().await) })
+}
+
+/// Two cheap queries (`pacman -Qq`, `flatpak list`) → installed sets.
+async fn collect_installed() -> Installed {
+    let pacman = tokio::process::Command::new("pacman")
+        .arg("-Qq")
+        .output()
+        .await
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let flatpak = tokio::process::Command::new("flatpak")
+        .args(["list", "--app", "--columns=application"])
+        .output()
+        .await
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Installed {
+        pacman,
+        flatpak,
+        ready: true,
+    }
+}
+
+impl cosmic::Application for App {
+    type Executor = executor::Default;
+    type Flags = ();
+    type Message = Message;
+    const APP_ID: &'static str = "ru.sigmachan.Toys";
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn init(core: Core, _flags: ()) -> (Self, cosmic::app::Task<Self::Message>) {
+        let mut nav_model = nav_bar::Model::default();
+        nav_model
+            .insert()
+            .text("⚡ Готово к игре")
+            .icon(widget::icon::from_name("applications-games-symbolic"))
+            .data::<usize>(DASH);
+        for (i, cat) in CATALOG.iter().enumerate() {
+            nav_model
+                .insert()
+                .text(format!("{}  ·  {}", cat.title, cat.items.len()))
+                .icon(widget::icon::from_name(cat_icon(cat.id)))
+                .data::<usize>(i);
+        }
+        nav_model.activate_position(0);
+
+        let mut app = App {
+            core,
+            nav_model,
+            query: String::new(),
+            installed: Installed::default(),
+        };
+        app.set_header_title("Toys — LinuxToys catalog".into());
+        let cmd = app.update_title();
+        (app, cosmic::app::Task::batch(vec![cmd, scan_task()]))
+    }
+
+    fn nav_model(&self) -> Option<&nav_bar::Model> {
+        Some(&self.nav_model)
+    }
+
+    fn on_nav_select(&mut self, id: nav_bar::Id) -> cosmic::app::Task<Self::Message> {
+        self.nav_model.activate(id);
+        // Refresh installed badges on every category switch (two cheap queries).
+        cosmic::app::Task::batch(vec![self.update_title(), scan_task()])
+    }
+
+    fn update(&mut self, message: Self::Message) -> cosmic::app::Task<Self::Message> {
+        match message {
+            Message::Search(q) => self.query = q,
+            Message::Open(url) => spawn("xdg-open", &[&url]),
+            Message::Copy(url) => {
+                return cosmic::iced::clipboard::write::<cosmic::Action<Message>>(url);
+            }
+            Message::Install(cmd) => run_in_terminal(&cmd),
+            Message::Launch(cmd) => launch_detached(&cmd),
+            Message::Scanned(installed) => self.installed = installed,
+            Message::Rescan => return scan_task(),
+        }
+        cosmic::app::Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Self::Message> {
+        let s = cosmic::theme::spacing();
+        let active = self.active_cat();
+        let q = self.query.trim().to_lowercase();
+        let searching = !q.is_empty();
+
+        let search = widget::text_input::search_input(
+            "фильтр… (steam, vpn, nvidia, neovim, obs …)",
+            &self.query,
+        )
+        .on_input(Message::Search)
+        .on_clear(Message::Search(String::new()))
+        .width(Length::Fill);
+
+        let (heading, body): (String, Element<Self::Message>) = if searching {
+            // Flat results across the whole catalog.
+            let mut cards: Vec<Element<Self::Message>> = Vec::new();
+            for cat in CATALOG {
+                for pkg in cat.items {
+                    let hay = format!("{} {} {}", pkg.name, pkg.host, cat.title).to_lowercase();
+                    if hay.contains(&q) {
+                        cards.push(card(pkg, self.status_of(pkg)));
+                    }
+                }
+            }
+            let heading = format!("Поиск «{}» — {} совпадений", self.query.trim(), cards.len());
+            let body = if cards.is_empty() {
+                Element::from(
+                    widget::container(widget::text::body("Ничего не найдено по этому фильтру."))
+                        .padding(s.space_l),
+                )
+            } else {
+                scroll_grid(cards)
+            };
+            (heading, body)
+        } else if active == DASH {
+            ("⚡ Готово к игре".to_string(), dashboard())
+        } else {
+            let cat = &CATALOG[active];
+            let picks = essentials(cat.id);
+
+            // Must-have picks (curated order), then the rest (alphabetical).
+            let mut ess: Vec<Element<Self::Message>> = Vec::new();
+            for name in picks {
+                if let Some(pkg) = cat.items.iter().find(|p| p.name == *name) {
+                    ess.push(card(pkg, self.status_of(pkg)));
+                }
+            }
+            let rest: Vec<Element<Self::Message>> = cat
+                .items
+                .iter()
+                .filter(|p| !picks.contains(&p.name))
+                .map(|p| card(p, self.status_of(p)))
+                .collect();
+
+            let installed = cat
+                .items
+                .iter()
+                .filter(|p| self.status_of(p) == Status::Installed)
+                .count();
+            let heading = format!(
+                "{} — {} пунктов · {} установлено",
+                cat.title,
+                cat.items.len(),
+                installed
+            );
+
+            let mut col = widget::Column::with_capacity(4).spacing(s.space_s);
+            if !ess.is_empty() {
+                col = col
+                    .push(widget::text::heading("★ Маст-хэв"))
+                    .push(grid(ess))
+                    .push(widget::text::heading("Остальное"));
+            }
+            col = col.push(grid(rest));
+            let body = Element::from(
+                widget::scrollable(widget::container(col).padding([0, 0, s.space_l, 0]))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
+            (heading, body)
+        };
+
+        widget::Column::with_capacity(3)
+            .spacing(s.space_s)
+            .padding(s.space_m)
+            .push(search)
+            .push(widget::text::title3(heading))
+            .push(body)
+            .into()
+    }
+}
+
+impl App {
+    fn update_title(&mut self) -> cosmic::app::Task<Message> {
+        let active = self.active_cat();
+        let cat = if active == DASH {
+            "Готово к игре"
+        } else {
+            CATALOG[active].title
+        };
+        let window_title = format!("{cat} — Toys");
+        self.set_header_title(format!("Toys  ·  {cat}"));
+        if let Some(id) = self.core.main_window_id() {
+            self.set_window_title(window_title, id)
+        } else {
+            cosmic::app::Task::none()
+        }
+    }
+}
+
+/// A wrapping grid of cards.
+fn grid(cards: Vec<Element<'static, Message>>) -> Element<'static, Message> {
+    widget::flex_row(cards)
+        .align_items(Alignment::Start)
+        .justify_items(Alignment::Start)
+        .into()
+}
+
+/// A single scrollable grid (used for flat search results).
+fn scroll_grid(cards: Vec<Element<'static, Message>>) -> Element<'static, Message> {
+    let s = cosmic::theme::spacing();
+    Element::from(
+        widget::scrollable(widget::container(grid(cards)).padding([0, 0, s.space_l, 0]))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+}
+
+/// Symbolic icon name for a category's nav entry.
+fn cat_icon(id: &str) -> &'static str {
+    match id {
+        "game" => "applications-games-symbolic",
+        "utils/privacy" => "network-vpn-symbolic",
+        "devs" => "applications-engineering-symbolic",
+        "devs/ides" => "text-editor-symbolic",
+        "utils" => "applications-utilities-symbolic",
+        "office" => "applications-graphics-symbolic",
+        "chat" => "user-available-symbolic",
+        "drivers" => "preferences-desktop-display-symbolic",
+        "extra" => "preferences-system-symbolic",
+        "repos" => "system-software-install-symbolic",
+        "sysadm" => "utilities-terminal-symbolic",
+        "utils/peripherals" => "input-mouse-symbolic",
+        "edu" => "accessories-dictionary-symbolic",
+        _ => "package-x-generic-symbolic",
+    }
+}
+
+/// Curated must-have picks per category (Ethan's opinion, ordered). Names must
+/// match catalog entries exactly; misses are skipped silently.
+fn essentials(cat_id: &str) -> &'static [&'static str] {
+    match cat_id {
+        "game" => &[
+            "Steam",
+            "Heroic Games Launcher",
+            "Lutris",
+            "ProtonPlus",
+            "Gamescope",
+            "Gamemode",
+            "GOverlay",
+            "GPU Screen Recorder",
+            "Lossless Scaling",
+            "Protontricks",
+            "Sunshine",
+            "Moonlight",
+        ],
+        "utils/privacy" => &[
+            "Hiddify",
+            "WireGuard",
+            "Mullvad VPN",
+            "Proton VPN",
+            "KeePassXC",
+            "Bitwarden",
+            "Cryptomator",
+            "Mullvad Browser",
+            "LibreWolf",
+        ],
+        "devs" => &[
+            "Docker",
+            "Tailscale",
+            "Starship",
+            "Mise",
+            "Node Version Manager",
+            "PyEnv",
+            "ZeroTier",
+            "Virt-Manager",
+        ],
+        "devs/ides" => &["NeoVim", "Visual Studio Code", "Zed", "Sublime Text"],
+        "utils" => &[
+            "OBS Studio",
+            "Bottles",
+            "Flatseal",
+            "Warehouse",
+            "Bazaar",
+            "LACT",
+            "EasyEffects",
+            "Mission Center",
+            "Nerd Fonts",
+            "VLC",
+            "Waydroid",
+        ],
+        "office" => &[
+            "Blender",
+            "Krita",
+            "gimp",
+            "Inkscape",
+            "Kdenlive",
+            "DaVinci Resolve",
+            "onlyoffice",
+            "obsidian",
+        ],
+        "chat" => &["Telegram", "Discord", "Signal Desktop", "slack"],
+        "drivers" => &[
+            "Nvidia Drivers (Open Modules)",
+            "Nvidia Drivers",
+            "ROCm",
+            "Xpadneo",
+        ],
+        "extra" => &[
+            "ZRAM/ZSWAP",
+            "EarlyOOM",
+            "Preload",
+            "Ananicy-cpp",
+            "CachyOS Kernel",
+            "codecfix",
+            "ufw",
+            "Touchégg",
+        ],
+        "repos" => &["Chaotic AUR", "Paru", "Flathub", "Cargo"],
+        "sysadm" => &["Topgrade", "CPU-X", "Cockpit Server", "Termius"],
+        "utils/peripherals" => &["OpenRGB", "OpenRazer", "Solaar", "Piper", "Input Remapper"],
+        "edu" => &["Stellarium", "GeoGebra"],
+        _ => &[],
+    }
+}
+
+/// One software recommendation card.
+fn card(pkg: &'static Pkg, status: Status) -> Element<'static, Message> {
+    let s = cosmic::theme::spacing();
+    let installed = status == Status::Installed;
+
+    let mut title_row = widget::Row::with_capacity(3)
+        .spacing(s.space_xxs)
+        .align_y(Alignment::Center);
+    title_row = title_row.push(widget::text::body(pkg.name).width(Length::Fill));
+    if installed {
+        title_row = title_row.push(widget::text::caption("✓").class(cosmic::theme::Text::Accent));
+    }
+    if pkg.broken {
+        title_row = title_row.push(widget::text::caption("⚠"));
+    }
+
+    let mut col = widget::Column::with_capacity(4).spacing(s.space_xs);
+    col = col.push(title_row);
+    if !pkg.host.is_empty() {
+        col = col.push(widget::text::caption(pkg.host));
+    }
+
+    let mut actions = widget::Row::with_capacity(3).spacing(s.space_xs);
+    if !pkg.install.is_empty() {
+        let label = if installed {
+            "Переустановить"
+        } else {
+            "Установить"
+        };
+        let button = if installed {
+            widget::button::standard(label)
+        } else {
+            widget::button::suggested(label)
+        };
+        actions = actions.push(button.on_press(Message::Install(pkg.install.to_string())));
+    }
+    if !pkg.url.is_empty() {
+        actions = actions
+            .push(widget::button::standard("Репо").on_press(Message::Open(pkg.url.to_string())))
+            .push(widget::button::text("⧉").on_press(Message::Copy(pkg.url.to_string())));
+    }
+    col = col.push(actions);
+
+    if installed {
+        col = col.push(widget::text::caption("✓ установлено").class(cosmic::theme::Text::Accent));
+    } else if !pkg.install.is_empty() {
+        col = col.push(widget::text::caption(pkg.install));
+    }
+
+    widget::container(col)
+        .class(cosmic::theme::Container::Card)
+        .padding(s.space_s)
+        .width(Length::Fixed(250.0))
+        .into()
+}
+
+/// A dashboard tile: title, description, and one or more (label, suggested, message) buttons.
+type Tile = (
+    &'static str,
+    &'static str,
+    Vec<(&'static str, bool, Message)>,
+);
+
+/// Gaming control panel — tiles that drive Kira's own stack (kms-hdr, LACT,
+/// cosmic-settings) plus a few zero-dependency maintenance actions. We link to
+/// existing tools rather than re-implement their controls.
+fn dashboard() -> Element<'static, Message> {
+    let s = cosmic::theme::spacing();
+
+    // (title, description, buttons[(label, suggested?, message)])
+    let tiles: Vec<Tile> =
+        vec![
+        (
+            "HDR / широкий гамут",
+            "Управление HDR на твоём kms-hdr injector'е — пик-нит, SDR-white, OLED-уход.",
+            vec![("Открыть HDR-панель", true, Message::Launch("kms-hdr-panel".into()))],
+        ),
+        (
+            "Шейдер-кэш",
+            "Снести залипшие GL / Vulkan / DXVK кэши. Лечит заикания и краши после смены драйвера.",
+            vec![("Очистить", true, Message::Install(SHADER_PURGE.into()))],
+        ),
+        (
+            "GPU — LACT",
+            "Тонкая настройка RTX 5090: power limit, частоты, кривые, мониторинг.",
+            vec![("Открыть LACT", true, Message::Launch("lact gui".into()))],
+        ),
+        (
+            "Gamescope / Дисплеи",
+            "Глобальные gamescope-пресеты, VRR и HDR — твоя страница Gaming в cosmic-settings.",
+            vec![("Открыть настройки", true, Message::Launch("cosmic-settings".into()))],
+        ),
+        (
+            "MangoHud",
+            "Правка оверлея: fps, frametime, gpu / cpu / vram / power, позиция.",
+            vec![("Править конфиг", true, Message::Install(MANGOHUD_EDIT.into()))],
+        ),
+        (
+            "Proton GE / EM",
+            "Папка кастомных Proton-сборок Steam (compatibilitytools.d).",
+            vec![("Открыть папку", true, Message::Launch(PROTON_DIR.into()))],
+        ),
+    ];
+
+    let cards: Vec<Element<Message>> = tiles
+        .into_iter()
+        .map(|(title, desc, btns)| {
+            let mut row = widget::Row::with_capacity(btns.len()).spacing(s.space_xs);
+            for (label, suggested, msg) in btns {
+                let button = if suggested {
+                    widget::button::suggested(label)
+                } else {
+                    widget::button::standard(label)
+                };
+                row = row.push(button.on_press(msg));
+            }
+            widget::container(
+                widget::Column::with_capacity(3)
+                    .spacing(s.space_xs)
+                    .push(widget::text::body(title))
+                    .push(widget::text::caption(desc))
+                    .push(row),
+            )
+            .class(cosmic::theme::Container::Card)
+            .padding(s.space_s)
+            .width(Length::Fixed(300.0))
+            .into()
+        })
+        .collect();
+
+    let grid = widget::flex_row(cards)
+        .align_items(Alignment::Start)
+        .justify_items(Alignment::Start);
+
+    Element::from(
+        widget::scrollable(widget::container(grid).padding([0, 0, s.space_l, 0]))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+}
+
+/// Launch a GUI tool detached, swallowing output. Runs via `sh -c` so `~`,
+/// pipelines and `&&` work.
+fn launch_detached(cmd: &str) {
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn spawn(cmd: &str, args: &[&str]) {
+    let _ = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Open a terminal, show the install command, wait for confirmation, then run it.
+fn run_in_terminal(cmd: &str) {
+    let inner = format!(
+        "printf '\\n  \\033[1;35m▶ %s\\033[0m\\n\\n' {q}; \
+         read -rp '  Enter — выполнить · Ctrl+C — отмена  '; \
+         {cmd}; ec=$?; \
+         printf '\\n  готово (код %s). Enter — закрыть ' \"$ec\"; read",
+        q = shell_quote(cmd),
+        cmd = cmd,
+    );
+    // (terminal, leading args before the shell command)
+    let attempts: &[(&str, &[&str])] = &[
+        ("cosmic-term", &["-e", "bash", "-lc"]),
+        ("alacritty", &["-e", "bash", "-lc"]),
+        ("foot", &["bash", "-lc"]),
+        ("kitty", &["bash", "-lc"]),
+        ("konsole", &["-e", "bash", "-lc"]),
+        ("gnome-terminal", &["--", "bash", "-lc"]),
+        ("xterm", &["-e", "bash", "-lc"]),
+    ];
+    for (term, pre) in attempts {
+        let ok = Command::new(term)
+            .args(*pre)
+            .arg(&inner)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+        if ok {
+            return;
+        }
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
