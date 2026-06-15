@@ -25,8 +25,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Sentinel nav id for the gaming dashboard (vs. a real catalog category index).
+/// Sentinel nav ids (vs. a real catalog category index).
 const DASH: usize = usize::MAX;
+const OPT: usize = usize::MAX - 1;
+
+/// Recommended Proton launch string for an NVIDIA + Wayland rig: Reflex/NVAPI
+/// (the real latency lever), keep shader cache, gamemode CPU scoping, MangoHud.
+const LAUNCH_BASE: &str =
+    "PROTON_ENABLE_NVAPI=1 DXVK_ENABLE_NVAPI=1 __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 gamemoderun mangohud %command%";
 
 const SHADER_PURGE: &str = "rm -rf ~/.cache/mesa_shader_cache ~/.cache/mesa_shader_cache_db \
 ~/.nv/GLCache ~/.cache/nvidia/GLCache ~/.cache/*.dxvk-cache 2>/dev/null; \
@@ -105,6 +111,91 @@ fn hdr_cmd(de: De) -> &'static str {
     }
 }
 
+/// Read-once system tuning state, for the Optimization panel.
+#[derive(Clone, Debug, Default)]
+pub struct SysInfo {
+    /// Path to the AMD 3D V-Cache mode node, if this is an X3D chip.
+    x3d_node: Option<String>,
+    x3d_mode: String,
+    /// CPUs on the V-cache die (largest L3), comma-joined for `taskset -c`.
+    x3d_mask: Option<String>,
+    governor: String,
+    split_lock: String,
+    max_map_count: String,
+    swappiness: String,
+    ntsync: bool,
+}
+
+fn read_trim(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Probe sysfs/proc once (instant file reads, no subprocess).
+fn probe_sys() -> SysInfo {
+    let x3d_node = [
+        "/sys/devices/platform/AMDI0101:00/amd_x3d_mode",
+        "/sys/bus/platform/drivers/amd_x3d_vcache/AMDI0101:00/amd_x3d_mode",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).exists())
+    .map(String::from);
+    let x3d_mode = x3d_node.as_deref().and_then(read_trim).unwrap_or_default();
+
+    // V-cache die = the CPUs reporting the largest L3 (index3) size.
+    let mut by_l3: std::collections::BTreeMap<u64, Vec<usize>> = std::collections::BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if let Some(n) = name
+                .strip_prefix("cpu")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                let p = format!("/sys/devices/system/cpu/cpu{n}/cache/index3/size");
+                if let Some(sz) = read_trim(&p) {
+                    let kb: u64 = sz
+                        .trim_end_matches(['K', 'M', 'G', 'B'])
+                        .parse()
+                        .unwrap_or(0)
+                        * if sz.ends_with('M') {
+                            1024
+                        } else if sz.ends_with('G') {
+                            1024 * 1024
+                        } else {
+                            1
+                        };
+                    by_l3.entry(kb).or_default().push(n);
+                }
+            }
+        }
+    }
+    // Only a meaningful mask on an asymmetric-cache chip (>1 distinct L3 size).
+    let x3d_mask = if by_l3.len() > 1 {
+        by_l3.values().next_back().map(|cpus| {
+            let mut c = cpus.clone();
+            c.sort_unstable();
+            c.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
+        })
+    } else {
+        None
+    };
+
+    SysInfo {
+        x3d_node,
+        x3d_mode,
+        x3d_mask,
+        governor: read_trim("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+            .unwrap_or_else(|| "?".into()),
+        split_lock: read_trim("/proc/sys/kernel/split_lock_mitigate").unwrap_or_else(|| "?".into()),
+        max_map_count: read_trim("/proc/sys/vm/max_map_count").unwrap_or_else(|| "?".into()),
+        swappiness: read_trim("/proc/sys/vm/swappiness").unwrap_or_else(|| "?".into()),
+        ntsync: std::path::Path::new("/dev/ntsync").exists(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     Search(String),
@@ -128,6 +219,7 @@ pub struct App {
     de: De,
     /// LinuxToys present → installs run through its multi-distro engine.
     lt: bool,
+    sys: SysInfo,
 }
 
 impl App {
@@ -231,6 +323,11 @@ impl cosmic::Application for App {
             .text("⚡ Готово к игре")
             .icon(widget::icon::from_name("applications-games-symbolic"))
             .data::<usize>(DASH);
+        nav_model
+            .insert()
+            .text("🛠 Оптимизация")
+            .icon(widget::icon::from_name("preferences-system-symbolic"))
+            .data::<usize>(OPT);
         for (i, cat) in CATALOG.iter().enumerate() {
             nav_model
                 .insert()
@@ -247,6 +344,7 @@ impl cosmic::Application for App {
             installed: Installed::default(),
             de: detect_de(),
             lt: has("linuxtoys"),
+            sys: probe_sys(),
         };
         app.set_header_title("Loadout — gaming & software catalog".into());
         let cmd = app.update_title();
@@ -315,6 +413,8 @@ impl cosmic::Application for App {
             (heading, body)
         } else if active == DASH {
             ("⚡ Готово к игре".to_string(), dashboard(self.de))
+        } else if active == OPT {
+            ("🛠 Оптимизация".to_string(), optimization(&self.sys))
         } else {
             let cat = &CATALOG[active];
             let picks = essentials(cat.id);
@@ -376,6 +476,8 @@ impl App {
         let active = self.active_cat();
         let cat = if active == DASH {
             "Готово к игре"
+        } else if active == OPT {
+            "Оптимизация"
         } else {
             CATALOG[active].title
         };
@@ -387,6 +489,145 @@ impl App {
             cosmic::app::Task::none()
         }
     }
+}
+
+/// Optimization panel — only the real, non-redundant levers for this rig
+/// (the rest is already tuned by CachyOS/the kernel, shown read-only).
+fn optimization(sys: &SysInfo) -> Element<'static, Message> {
+    let s = cosmic::theme::spacing();
+    let card = |title: String, desc: String, buttons: Vec<Element<'static, Message>>| {
+        let mut row = widget::Row::with_capacity(buttons.len()).spacing(s.space_xs);
+        for b in buttons {
+            row = row.push(b);
+        }
+        widget::container(
+            widget::Column::with_capacity(3)
+                .spacing(s.space_xs)
+                .push(widget::text::body(title))
+                .push(widget::text::caption(desc))
+                .push(row),
+        )
+        .class(cosmic::theme::Container::Card)
+        .padding(s.space_s)
+        .width(Length::Fixed(320.0))
+        .into()
+    };
+
+    let mut cards: Vec<Element<'static, Message>> = Vec::new();
+
+    // X3D V-Cache mode — the standout rig-specific lever (3D V-cache CPUs).
+    if let Some(node) = &sys.x3d_node {
+        let cache = format!("echo cache | sudo tee {node}");
+        let freq = format!("echo frequency | sudo tee {node}");
+        cards.push(card(
+            "X3D V-Cache режим".into(),
+            format!(
+                "Приоритет 3D-кэш-CCD (игры) vs частотного (работа). Сейчас: {}.",
+                if sys.x3d_mode.is_empty() {
+                    "?"
+                } else {
+                    &sys.x3d_mode
+                }
+            ),
+            vec![
+                widget::button::suggested("Кэш (игры)")
+                    .on_press(Message::Install(cache))
+                    .into(),
+                widget::button::standard("Частота (работа)")
+                    .on_press(Message::Install(freq))
+                    .into(),
+            ],
+        ));
+    }
+
+    // Per-game launch string — Reflex/NVAPI is the real NVIDIA latency lever.
+    cards.push(card(
+        "Лаунч-строка: Reflex + NVAPI".into(),
+        "Steam → свойства игры → параметры запуска. Включает Reflex/NVAPI, кэш шейдеров, gamemode (CPU), MangoHud.".into(),
+        vec![widget::button::suggested("Копировать")
+            .on_press(Message::Copy(LAUNCH_BASE.into()))
+            .into()],
+    ));
+
+    // CCD-pinned variant (only on an asymmetric-cache chip).
+    if let Some(mask) = &sys.x3d_mask {
+        let pinned = format!("taskset -c {mask} {LAUNCH_BASE}");
+        cards.push(card(
+            "Лаунч-строка + пин на X3D".into(),
+            format!("То же + привязка к кэш-CCD по детекту L3. Ядра: {mask}."),
+            vec![widget::button::suggested("Копировать")
+                .on_press(Message::Copy(pinned))
+                .into()],
+        ));
+    }
+
+    // Read-only status — honest "already tuned" panel, no placebo buttons.
+    let ok = |b: bool| if b { "✓" } else { "·" };
+    let split_ok = sys.split_lock == "0";
+    let mmc_ok = sys
+        .max_map_count
+        .parse::<u64>()
+        .map(|v| v >= 1_000_000)
+        .unwrap_or(false);
+    let status = widget::Column::with_capacity(7)
+        .spacing(s.space_xxs)
+        .push(widget::text::body("Уже оптимально (ядро / CachyOS)"))
+        .push(widget::text::caption(format!(
+            "CPU governor: {}",
+            sys.governor
+        )))
+        .push(
+            widget::text::caption(format!(
+                "{} split-lock mitigate: {} (0 = off)",
+                ok(split_ok),
+                sys.split_lock
+            ))
+            .class(if split_ok {
+                cosmic::theme::Text::Accent
+            } else {
+                cosmic::theme::Text::Default
+            }),
+        )
+        .push(
+            widget::text::caption(format!(
+                "{} vm.max_map_count: {}",
+                ok(mmc_ok),
+                sys.max_map_count
+            ))
+            .class(if mmc_ok {
+                cosmic::theme::Text::Accent
+            } else {
+                cosmic::theme::Text::Default
+            }),
+        )
+        .push(widget::text::caption(format!(
+            "vm.swappiness: {}",
+            sys.swappiness
+        )))
+        .push(
+            widget::text::caption(format!("{} NTSYNC (futex/wine): present", ok(sys.ntsync)))
+                .class(if sys.ntsync {
+                    cosmic::theme::Text::Accent
+                } else {
+                    cosmic::theme::Text::Default
+                }),
+        );
+    cards.push(
+        widget::container(status)
+            .class(cosmic::theme::Container::Card)
+            .padding(s.space_s)
+            .width(Length::Fixed(320.0))
+            .into(),
+    );
+
+    let grid_el = widget::flex_row(cards)
+        .align_items(Alignment::Start)
+        .justify_items(Alignment::Start);
+    Element::from(
+        widget::scrollable(widget::container(grid_el).padding([0, 0, s.space_l, 0]))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
 }
 
 /// A wrapping grid of cards.
